@@ -680,17 +680,24 @@ class HeliosHead:
             return {"state": "idle", "cleanup_pending": True, "action_id": self.active_id}
         return {"state": "idle"}
 
+    def _admission_error(self):
+        # Called under self.lock. A new gesture (even a no-op reset) cannot
+        # verify the previous session's stop, waypoint cleanup or lease.
+        if self.completion_failed:
+            return f"{self.last_error}。{COMPLETION_ERROR}" if self.last_error else COMPLETION_ERROR
+        if self.last_error:
+            return f"{self.last_error}。请在 HMI 核实停稳、队列为空且控制权已释放后重启驱动"
+        return None
+
     def dispatch(self, action, args):
         if action == self.PREFIX:
             return self.get_tool()
         if action in ("start", "info"):
             with self.lock:
-                if self.completion_failed:
-                    error = f"{self.last_error}。{COMPLETION_ERROR}" if self.last_error else COMPLETION_ERROR
-                    return {"state": "ready" if action == "start" else "error",
-                            "motion_enabled": self.motion_enabled, "completion_failed": True,
-                            "error": error}
                 info = {"state": "ready", "motion_enabled": self.motion_enabled}
+                if self.completion_failed or (action == "start" and self.last_error):
+                    return {**info, "state": "ready" if action == "start" else "error",
+                            "completion_failed": self.completion_failed, "error": self._admission_error()}
                 if action == "start":
                     return info
                 info["completion_failed"] = False
@@ -742,10 +749,11 @@ class HeliosHead:
                 return {"error": "驱动正在关闭，不能启动新的头部动作"}
             if not self.motion_enabled:
                 return {"error": "请在 Motus 卡片设置中启用 iNex 头部控制"}
-            if self.completion_failed:
-                return {"error": COMPLETION_ERROR}
             if self.active_id is not None:
                 return {"error": "Head action already running"}
+            error = self._admission_error()
+            if error:
+                return {"error": error}
             try:
                 callback = completion_callback()
             except (OSError, ValueError, RuntimeError):
@@ -812,8 +820,6 @@ class HeliosHead:
         finally:
             with self.lock:
                 self.completion_failed = completion_failed
-                if status == "completed":
-                    self.last_error = None
                 self.active_id = None
                 self.cancelled = None
                 self.worker = None

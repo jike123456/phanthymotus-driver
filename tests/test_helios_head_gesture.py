@@ -1279,6 +1279,15 @@ def test_rejected_gesture_does_not_fail_later_teardown(monkeypatch, configured_c
     for _ in range(2):
         assert driver.dispatch("info", {})["state"] == "ready"
         assert driver.dispatch("stop", {}) == {"state": "idle"}
+    timed_session.check.side_effect = None
+    complete = capture_completion(monkeypatch)
+    retry = driver.dispatch("reset", {"confirm_motion": True})
+    worker = driver.worker
+    driver.response_sent(retry["action_id"])
+    assert complete()[:2] == (retry["action_id"], "completed")
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    timed_session.move.assert_not_awaited()
 
 
 @pytest.mark.parametrize("failure", [None, "halt", "release"])
@@ -1350,6 +1359,7 @@ def test_stop_confirmation_does_not_wait_for_lease_or_acp(
     if failure:
         assert driver.dispatch("stop", {}) == {"state": "error", "error": result["error"]}
         assert driver.dispatch("info", {})["error"] == result["error"]
+        assert result["error"] in driver.dispatch("nod", {"confirm_motion": True})["error"]
     else:
         assert driver.dispatch("stop", {}) == {"state": "idle"}
         assert driver.dispatch("info", {})["state"] == "ready"
@@ -1555,6 +1565,7 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
         assert "控制权已转移" in receipt["error"]
         assert driver.dispatch("stop", {}) == {"state": "error", "error": receipt["error"]}
         assert driver.dispatch("info", {})["error"] == receipt["error"]
+        assert receipt["error"] in driver.dispatch("reset", {"confirm_motion": True})["error"]
         if interrupt == "transfer_before_return":
             assert "未确认头部路点已清除" in receipt["error"]
             assert sent[-2:] == ["robot/load_joint_waypoints", "session/status"]
@@ -1578,6 +1589,23 @@ def test_head_socket_execution_reports_terminal_state_and_releases(
         if interrupt == "cancel_rejected":
             assert "未确认头部路点已清除" in receipt["error"]
             assert "plan/cancel failed" in caplog.text
+            # The head is centered. A no-op reset cannot prove the queue is empty.
+            before = sent.copy()
+            for mode in ("disabled", "enabled"):
+                driver.dispatch("config", {"head_control": mode})
+            start = driver.dispatch("start", {})
+            assert start["state"] == "ready"
+            assert receipt["error"] in start["error"]
+            callback = Mock()
+            monkeypatch.setattr(head, "completion_callback", callback)
+            for action in ("reset", "nod", "shake", "scan"):
+                refused = driver.dispatch(action, {"confirm_motion": True})
+                assert "action_id" not in refused and receipt["error"] in refused["error"]
+                assert "重启驱动" in refused["error"]
+            callback.assert_not_called()
+            for action in ("info", "stop", "cancel"):
+                assert driver.dispatch(action, {})["error"] == receipt["error"]
+            assert sent == before and driver.worker is None
     if release_error:
         assert "控制权已释放" in receipt["error"]
         assert "release failed" in caplog.text
